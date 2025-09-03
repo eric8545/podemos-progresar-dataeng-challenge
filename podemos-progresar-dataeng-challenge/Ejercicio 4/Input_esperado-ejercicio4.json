@@ -1,0 +1,4 @@
+{
+  "systems": ["core_banking","cards","payments","ledger", "crm", "fx", "billing", "fees", "collections", "loans", "treasury", "fraud", "atm", "pos", "gateway"],
+  "runDate": "2025-09-01"
+}

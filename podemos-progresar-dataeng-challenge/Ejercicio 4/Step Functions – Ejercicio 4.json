@@ -1,0 +1,158 @@
+{
+  "Comment": "Orquestación regulatoria diaria (deadline 06:00). Disparo 04:05 via EventBridge.",
+  "StartAt": "Initialize",
+  "TimeoutSeconds": 7200,
+  "States": {
+    "Initialize": {
+      "Type": "Pass",
+      "Parameters": {
+        "systems.$": "$.systems",
+        "runDate.$": "$.runDate",
+        "deadline": "06:00",
+        "maxRetries": 3,
+        "backoff": 2
+      },
+      "ResultPath": "$.ctx",
+      "Next": "IngestAndValidateAll"
+    },
+    "IngestAndValidateAll": {
+      "Type": "Map",
+      "ItemsPath": "$.ctx.systems",
+      "Parameters": {
+        "system.$": "$$.Map.Item.Value",
+        "runDate.$": "$.ctx.runDate"
+      },
+      "ResultPath": "$.perSystem",
+      "Iterator": {
+        "StartAt": "IngestFromS3Landing",
+        "States": {
+          "IngestFromS3Landing": {
+            "Type": "Task",
+            "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:ingest_from_landing",
+            "Retry": [
+              {
+                "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+                "IntervalSeconds": 60,
+                "MaxAttempts": 3,
+                "BackoffRate": 2.0
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "MarkPending"
+              }
+            ],
+            "Next": "ValidateManifest"
+          },
+          "ValidateManifest": {
+            "Type": "Task",
+            "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:validate_manifest",
+            "ResultPath": "$.validation",
+            "Catch": [
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.error",
+                "Next": "MarkPending"
+              }
+            ],
+            "Next": "DecisionReady"
+          },
+          "DecisionReady": {
+            "Type": "Choice",
+            "Choices": [
+              {
+                "Variable": "$.validation.status",
+                "StringEquals": "READY",
+                "Next": "MarkReady"
+              }
+            ],
+            "Default": "MarkPending"
+          },
+          "MarkReady": {
+            "Type": "Pass",
+            "Parameters": {
+              "system.$": "$.system",
+              "status": "READY"
+            },
+            "End": true
+          },
+          "MarkPending": {
+            "Type": "Pass",
+            "Parameters": {
+              "system.$": "$.system",
+              "status": "PENDING"
+            },
+            "End": true
+          }
+        }
+      },
+      "Next": "SummarizeValidation"
+    },
+    "SummarizeValidation": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:summarize_validation",
+      "ResultPath": "$.summary",
+      "Next": "ConsolidateData"
+    },
+    "ConsolidateData": {
+      "Type": "Task",
+      "Resource": "arn:aws:glue:REGION:ACCOUNT:job/consolidation_glue_job",
+      "ResultPath": "$.consolidation",
+      "Retry": [
+        {
+          "ErrorEquals": ["Glue.AWSGlueException", "States.TaskFailed"],
+          "IntervalSeconds": 90,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Rollback"
+        }
+      ],
+      "Next": "MergeToRegulatory"
+    },
+    "MergeToRegulatory": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:redshift_merge_regulatory",
+      "ResultPath": "$.merge",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Rollback"
+        }
+      ],
+      "Next": "PublishReportArtifacts"
+    },
+    "PublishReportArtifacts": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:publish_report_artifacts",
+      "ResultPath": "$.publish",
+      "Next": "NotifyAndEnd"
+    },
+    "Rollback": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:redshift_rollback_to_snapshot",
+      "ResultPath": "$.rollback",
+      "Next": "NotifyFailure"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:notify_sns_failure",
+      "ResultPath": "$.notified",
+      "End": true
+    },
+    "NotifyAndEnd": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:notify_sns_success",
+      "ResultPath": "$.notified",
+      "End": true
+    }
+  }
+}
